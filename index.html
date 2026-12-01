@@ -2,6 +2,7 @@
 <html lang="th">
 <head>
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>คลังอ่านคำพื้นฐาน โรงเรียนบ้านโพนก้างปลา</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
@@ -258,6 +259,7 @@
                 <span id="speakBtnText">ฟังเสียงอ่าน</span>
               </button>
             </div>
+            <p id="audioStatusHint" class="hidden font-kid text-xs font-bold text-amber-600 -mt-3 mb-4"></p>
 
             <div class="max-w-lg mx-auto my-5 p-4 rounded-2xl bg-sky-50/80 border-2 border-dashed border-sky-300">
               <p class="font-kid text-xs font-bold text-sky-700 uppercase mb-1">🎙️ ป้ายแสดงเสียงที่ระบบได้ยิน</p>
@@ -317,7 +319,7 @@
           </button>
         </div>
 
-        <button type="button" onclick="logoutAdmin(); playSfx('click');" id="btnAdminLogoutTop" class="hidden px-4 py-2.5 rounded-2xl font-kid font-bold text-sm bg-rose-50 text-rose-600 hover:bg-rose-100 transition">
+        <button type="button" onclick="logoutAdmin(); playSfx('click');" id="btnAdminLogoutInner" class="px-4 py-2.5 rounded-2xl font-kid font-bold text-sm bg-rose-50 text-rose-600 hover:bg-rose-100 transition">
           <i class="fa-solid fa-right-from-bracket mr-1"></i> ออกจากระบบ
         </button>
       </div>
@@ -480,6 +482,7 @@
       });
       window.google = { script: { run: createRunner(null, null) } };
     }
+
     let appState = {
       words: [
         { id: 'W001', word: 'แม่น้ำ', reading: 'แม่-น้ำ', active: true },
@@ -510,6 +513,11 @@
 
     let studentBarChartInstance = null;
     let audioCtx = null;
+
+    // แคชไฟล์เสียง MP3 ที่ดึงจาก Sound of Text API เพื่อเล่นได้ทันทีไม่ดีเลย์
+    const ttsUrlCache = {};
+    const ttsPendingRequests = {};
+    let currentSpeakToken = 0;
 
     function initAudioContextOnce() {
       if (!audioCtx) {
@@ -612,7 +620,6 @@
               appState.settings.adminPasscode = data.settings.adminPasscode || appState.settings.adminPasscode;
             }
 
-            // ถ้านักเรียนที่เลือกอยู่ถูกลบออกจากชีต ให้เด้งกลับหน้าเลือกรายชื่อ
             if (appState.currentStudentId && !appState.students.some(s => s.id === appState.currentStudentId)) {
               changeStudent();
             }
@@ -631,7 +638,6 @@
         .getInitialData();
     }
 
-    // อัปเดตข้อมูลอัตโนมัติทุกครั้งที่สลับแท็บกลับมาจาก Google Sheets
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         fetchServerData();
@@ -674,12 +680,24 @@
       return word.slice(0, mid) + '-' + word.slice(mid);
     }
 
-    // ระบบเสียงอ่าน 100% (Robust Web Speech API + Cloud TTS Fallback)
+    // ==================== ระบบเสียงอ่านอัปเกรดหลายแหล่ง (Multi-Source TTS) ====================
+    function getBestThaiVoice() {
+      if (!('speechSynthesis' in window)) return null;
+      const voices = window.speechSynthesis.getVoices() || [];
+      const thaiVoices = voices.filter(v => v.lang && (v.lang.toLowerCase().startsWith('th') || v.lang.toLowerCase().includes('tha')));
+      if (thaiVoices.length === 0) return null;
+
+      // ให้ความสำคัญกับเสียงธรรมชาติ (Natural / Google / Premwadee / Kanya) ก่อน
+      const preferred = thaiVoices.find(v =>
+        /natural|premwadee|google|kanya|niwat/i.test(v.name)
+      );
+      return preferred || thaiVoices[0];
+    }
+
     function initVoices() {
       if (!('speechSynthesis' in window)) return;
       const loadVoices = () => {
-        const voices = window.speechSynthesis.getVoices() || [];
-        appState.thaiVoice = voices.find(v => v.lang && (v.lang.toLowerCase().includes('th') || v.lang.toLowerCase().includes('tha'))) || null;
+        appState.thaiVoice = getBestThaiVoice();
       };
       loadVoices();
       if (window.speechSynthesis.onvoiceschanged !== undefined) {
@@ -687,11 +705,27 @@
       }
     }
 
-    function animateSpeakButton(active) {
+    function showAudioHint(msg = '') {
+      const el = document.getElementById('audioStatusHint');
+      if (!el) return;
+      if (!msg) {
+        el.textContent = '';
+        el.classList.add('hidden');
+      } else {
+        el.textContent = msg;
+        el.classList.remove('hidden');
+      }
+    }
+
+    function animateSpeakButton(state) {
       const icon = document.getElementById('speakIcon');
       const text = document.getElementById('speakBtnText');
       if (!icon || !text) return;
-      if (active) {
+
+      if (state === 'loading') {
+        icon.className = 'fa-solid fa-spinner fa-spin text-2xl text-slate-900';
+        text.textContent = 'กำลังโหลดเสียง...';
+      } else if (state === 'playing' || state === true) {
         icon.className = 'fa-solid fa-volume-high fa-beat text-2xl text-slate-900';
         text.textContent = 'กำลังอ่าน...';
       } else {
@@ -700,63 +734,231 @@
       }
     }
 
-    function speakCurrentWord() {
+    // ดึงไฟล์เสียง MP3 จาก Sound of Text API (ใช้เสียงภาษาไทยโดยไม่ต้องลง Voice Pack ในเครื่อง)
+    async function fetchSoundOfTextUrl(text) {
+      const clean = (text || '').trim();
+      if (!clean) return null;
+      if (ttsUrlCache[clean]) return ttsUrlCache[clean];
+      if (ttsPendingRequests[clean]) return ttsPendingRequests[clean];
+
+      const requestPromise = (async () => {
+        try {
+          const createRes = await fetch('https://api.soundoftext.com/sounds', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              engine: 'Google',
+              data: { text: clean, voice: 'th-TH' }
+            })
+          });
+          if (!createRes.ok) return null;
+          const createData = await createRes.json();
+          if (!createData || !createData.success || !createData.id) return null;
+
+          // รอเซิร์ฟเวอร์สร้างไฟล์ MP3 (ปกติประมาณ 0.3 - 1 วินาที)
+          for (let attempt = 0; attempt < 10; attempt++) {
+            await new Promise(r => setTimeout(r, attempt === 0 ? 250 : 350));
+            const statusRes = await fetch('https://api.soundoftext.com/sounds/' + encodeURIComponent(createData.id));
+            if (!statusRes.ok) continue;
+            const statusData = await statusRes.json();
+            if (statusData.status === 'Done' && statusData.location) {
+              ttsUrlCache[clean] = statusData.location;
+              return statusData.location;
+            }
+            if (statusData.status === 'Error') {
+              return null;
+            }
+          }
+          return null;
+        } catch (err) {
+          console.warn('SoundOfText API error:', err);
+          return null;
+        } finally {
+          delete ttsPendingRequests[clean];
+        }
+      })();
+
+      ttsPendingRequests[clean] = requestPromise;
+      return requestPromise;
+    }
+
+    // โหลดเสียงล่วงหน้าแบบเงียบๆ เมื่อเปิดการ์ดคำศัพท์ เพื่อให้กดปุ๊บดังปั๊บ
+    function preloadTtsAudio(word) {
+      if (!word || ttsUrlCache[word]) return;
+      fetchSoundOfTextUrl(word).catch(() => {});
+    }
+
+    // เล่นไฟล์เสียงผ่าน <audio> และคืนค่า Promise ว่าเล่นสำเร็จหรือไม่
+    function playAudioElementUrl(url, token) {
+      return new Promise((resolve) => {
+        if (token !== currentSpeakToken || !url) {
+          resolve(false);
+          return;
+        }
+
+        const player = document.getElementById('ttsAudioPlayer');
+        let settled = false;
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutId);
+          player.onended = null;
+          player.onerror = null;
+          resolve(ok);
+        };
+
+        const timeoutId = setTimeout(() => {
+          if (player.paused && player.currentTime === 0) {
+            finish(false);
+          }
+        }, 4000);
+
+        player.onended = () => {
+          if (token === currentSpeakToken) animateSpeakButton(false);
+          finish(true);
+        };
+        player.onerror = () => finish(false);
+
+        try {
+          player.pause();
+          player.currentTime = 0;
+          player.src = url;
+          player.volume = 1.0;
+          const playPromise = player.play();
+          if (playPromise !== undefined) {
+            playPromise
+              .then(() => {
+                if (token === currentSpeakToken) animateSpeakButton('playing');
+              })
+              .catch(() => finish(false));
+          } else {
+            animateSpeakButton('playing');
+          }
+        } catch (e) {
+          finish(false);
+        }
+      });
+    }
+
+    // อ่านออกเสียงผ่าน Web Speech API (แก้บั๊ก cancel ของ Chrome และตรวจจับกรณีเสียงเงียบ)
+    function speakViaWebSpeechApi(textToSpeak, token) {
+      return new Promise((resolve) => {
+        if (!('speechSynthesis' in window) || token !== currentSpeakToken) {
+          resolve(false);
+          return;
+        }
+
+        try {
+          const synth = window.speechSynthesis;
+          if (synth.speaking || synth.pending) {
+            synth.cancel();
+          }
+
+          const utter = new SpeechSynthesisUtterance(textToSpeak);
+          utter.lang = 'th-TH';
+          utter.rate = 0.88;
+          utter.volume = 1.0;
+
+          const voice = getBestThaiVoice();
+          if (voice) {
+            appState.thaiVoice = voice;
+            utter.voice = voice;
+          }
+
+          let started = false;
+          let settled = false;
+          const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(startGuard);
+            clearTimeout(endGuard);
+            if (token === currentSpeakToken) animateSpeakButton(false);
+            resolve(ok);
+          };
+
+          // ถ้าเครื่องไม่มีเสียงภาษาไทย บางครั้ง onstart จะไม่ทำงานเลย
+          const startGuard = setTimeout(() => {
+            if (!started) {
+              try { synth.cancel(); } catch (e) {}
+              finish(false);
+            }
+          }, 1200);
+
+          const endGuard = setTimeout(() => finish(started), 6000);
+
+          utter.onstart = () => {
+            started = true;
+            if (token === currentSpeakToken) animateSpeakButton('playing');
+          };
+          utter.onend = () => finish(true);
+          utter.onerror = () => finish(false);
+
+          synth.speak(utter);
+        } catch (e) {
+          resolve(false);
+        }
+      });
+    }
+
+    async function speakCurrentWord() {
       const queue = appState.practiceQueue;
       if (queue.length === 0) return;
       const item = queue[appState.currentQueueIndex];
       const textToSpeak = (item.word || '').trim();
       if (!textToSpeak) return;
 
-      animateSpeakButton(true);
+      const token = ++currentSpeakToken;
+      showAudioHint('');
 
-      // ลองใช้ Google Translate TTS ผ่าน audio element ก่อน เพื่อความดังและชัดเจน 100% ทุกเครื่อง
-      const player = document.getElementById('ttsAudioPlayer');
-      const encoded = encodeURIComponent(textToSpeak);
-      player.src = 'https://translate.googleapis.com/translate_tts?client=gtx&ie=UTF-8&tl=th&dt=t&q=' + encoded;
-      
-      let fallbackTriggered = false;
-      const triggerWebSpeechFallback = () => {
-        if (fallbackTriggered) return;
-        fallbackTriggered = true;
-        speakViaWebSpeechApi(textToSpeak);
-      };
-
-      player.onended = () => animateSpeakButton(false);
-      player.onerror = () => triggerWebSpeechFallback();
-
-      const playPromise = player.play();
-      if (playPromise !== undefined) {
-        playPromise.catch(() => triggerWebSpeechFallback());
-      }
-    }
-
-    function speakViaWebSpeechApi(textToSpeak) {
+      // หยุดเสียงเก่าที่กำลังเล่นอยู่
       try {
-        if ('speechSynthesis' in window) {
+        const player = document.getElementById('ttsAudioPlayer');
+        player.pause();
+        if ('speechSynthesis' in window && (window.speechSynthesis.speaking || window.speechSynthesis.pending)) {
           window.speechSynthesis.cancel();
-          const utter = new SpeechSynthesisUtterance(textToSpeak);
-          utter.lang = 'th-TH';
-          utter.rate = 0.85;
-          utter.volume = 1.0;
-
-          if (appState.thaiVoice) {
-            utter.voice = appState.thaiVoice;
-          }
-
-          utter.onend = () => animateSpeakButton(false);
-          utter.onerror = () => {
-            animateSpeakButton(false);
-            const player = document.getElementById('ttsAudioPlayer');
-            player.src = 'https://api.streamelements.com/kappa/v2/speech?voice=th-TH-Standard-A&text=' + encodeURIComponent(textToSpeak);
-            player.play().catch(() => {});
-          };
-
-          window.speechSynthesis.speak(utter);
-          setTimeout(() => animateSpeakButton(false), 2500);
-          return;
         }
       } catch (e) {}
+
+      // ชั้นที่ 1: ถ้าโหลดเสียง MP3 จาก Sound of Text เก็บไว้ในแคชแล้ว ให้เล่นทันที (ดังชัดทุกเครื่อง)
+      if (ttsUrlCache[textToSpeak]) {
+        animateSpeakButton('playing');
+        const playedCached = await playAudioElementUrl(ttsUrlCache[textToSpeak], token);
+        if (playedCached || token !== currentSpeakToken) return;
+        delete ttsUrlCache[textToSpeak];
+      }
+
+      // ชั้นที่ 2: ถ้าเครื่องมีเสียงภาษาไทยแท้ๆ ในเบราว์เซอร์ (เช่น Edge, Android, iOS) ให้อ่านทันทีไม่รอนาน
+      const nativeThaiVoice = getBestThaiVoice();
+      if (nativeThaiVoice) {
+        animateSpeakButton('playing');
+        const playedNative = await speakViaWebSpeechApi(textToSpeak, token);
+        if (playedNative || token !== currentSpeakToken) {
+          preloadTtsAudio(textToSpeak);
+          return;
+        }
+      }
+
+      // ชั้นที่ 3: ดึงไฟล์ MP3 เสียงภาษาไทยจาก Sound of Text API (แก้ปัญหาคอมไม่มีเสียงไทย)
+      animateSpeakButton('loading');
+      const soundOfTextUrl = await fetchSoundOfTextUrl(textToSpeak);
+      if (token !== currentSpeakToken) return;
+
+      if (soundOfTextUrl) {
+        const playedSot = await playAudioElementUrl(soundOfTextUrl, token);
+        if (playedSot || token !== currentSpeakToken) return;
+      }
+
+      // ชั้นที่ 4: ลองแหล่งสำรอง Google Translate TTS (client=tw-ob)
+      const gttsFallbackUrl = 'https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=th&q=' + encodeURIComponent(textToSpeak);
+      const playedGtts = await playAudioElementUrl(gttsFallbackUrl, token);
+      if (playedGtts || token !== currentSpeakToken) return;
+
+      // ชั้นที่ 5: ลองบังคับอ่านด้วยเสียงของเบราว์เซอร์อีกครั้งเป็นทางเลือกสุดท้าย
+      const playedFallbackSpeech = await speakViaWebSpeechApi(textToSpeak, token);
+      if (playedFallbackSpeech || token !== currentSpeakToken) return;
+
       animateSpeakButton(false);
+      showAudioHint('⚠️ ไม่สามารถเล่นเสียงได้ กรุณาตรวจสอบลำโพง/อินเทอร์เน็ต หรือเปิดผ่าน Microsoft Edge (มีเสียงภาษาไทยในตัว)');
     }
 
     function refreshAllViews() {
@@ -1084,6 +1286,8 @@
       const cardArea = document.getElementById('practiceCardContent');
       const emptyArea = document.getElementById('emptyQueueContent');
 
+      showAudioHint('');
+
       if (queue.length === 0) {
         cardArea.classList.add('hidden');
         emptyArea.classList.remove('hidden');
@@ -1104,6 +1308,13 @@
 
       document.getElementById('displayTargetWord').textContent = item.word;
       document.getElementById('displayReading').textContent = item.reading || item.word;
+
+      // โหลดเสียง MP3 ของคำปัจจุบันและคำถัดไปล่วงหน้า
+      preloadTtsAudio(item.word);
+      const nextItem = queue[(appState.currentQueueIndex + 1) % queue.length];
+      if (nextItem && nextItem.word !== item.word) {
+        preloadTtsAudio(nextItem.word);
+      }
 
       const rec = appState.records.find(r => r.studentId === appState.currentStudentId && r.wordId === item.id);
       const badgeEl = document.getElementById('cardStatusBadge');
@@ -1132,6 +1343,7 @@
       renderPracticeCard();
     }
 
+    // ==================== ระบบไมโครโฟนรับเสียงพูด (พร้อมแจ้งเตือนสาเหตุชัดเจน) ====================
     function setupSpeechRecognition() {
       const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (!SpeechRecognition) return;
@@ -1144,10 +1356,14 @@
       recognition.onstart = () => {
         appState.isListening = true;
         const btn = document.getElementById('btnStartMic');
-        btn.classList.add('pulse-mic', 'bg-rose-500', 'hover:bg-rose-600');
-        btn.classList.remove('bg-sky-500', 'hover:bg-sky-600');
+        if (btn) {
+          btn.classList.add('pulse-mic', 'from-rose-500', 'to-red-600', 'hover:from-rose-600', 'hover:to-red-700', 'border-red-800');
+          btn.classList.remove('from-sky-400', 'to-indigo-500', 'hover:from-sky-500', 'hover:to-indigo-600', 'border-indigo-700');
+        }
         document.getElementById('micBtnLabel').textContent = 'กำลังฟังเสียง... (พูดเลย)';
         document.getElementById('spokenTextBadge').textContent = 'กำลังฟังเสียงเด็กๆ อยู่จ้า...';
+        document.getElementById('spokenTextBadge').className = 'font-kid text-2xl font-bold text-sky-600 min-h-[2.25rem] flex items-center justify-center';
+        document.getElementById('speechFeedbackMsg').textContent = '';
       };
 
       recognition.onresult = (event) => {
@@ -1159,12 +1375,36 @@
         const badge = document.getElementById('spokenTextBadge');
         badge.textContent = cleanSpoken || '...';
 
-        if (event.results[0].isFinal) {
+        if (event.results[event.results.length - 1].isFinal) {
           evaluateSpokenWord(cleanSpoken);
         }
       };
 
-      recognition.onerror = () => stopListeningUI();
+      recognition.onerror = (event) => {
+        stopListeningUI();
+        const msgEl = document.getElementById('speechFeedbackMsg');
+        const badgeEl = document.getElementById('spokenTextBadge');
+        const errCode = event && event.error ? event.error : 'unknown';
+
+        const errorMessages = {
+          'not-allowed': '⚠️ ยังไม่ได้อนุญาตใช้ไมโครโฟน กรุณากดรูปกุญแจ/ตั้งค่าข้างช่องเว็บด้านบน แล้วเลือก "อนุญาตไมโครโฟน"',
+          'service-not-allowed': '⚠️ เบราว์เซอร์บล็อกระบบรับเสียง (ห้ามเปิดผ่านแอป LINE/Facebook หรือเปิดจากไฟล์ในเครื่องตรงๆ)',
+          'audio-capture': '⚠️ ไม่พบไมโครโฟนในเครื่อง กรุณาเสียบไมโครโฟนหรือหูฟังที่มีไมค์',
+          'no-speech': '🎤 ไม่ได้ยินเสียงพูด ลองกดปุ่มแล้วพูดให้ดังและชัดเจนอีกครั้งนะ',
+          'network': '⚠️ เชื่อมต่ออินเทอร์เน็ตไม่ได้ ระบบรับเสียงจำเป็นต้องใช้อินเทอร์เน็ต'
+        };
+
+        const friendlyMsg = errorMessages[errCode] || `⚠️ ไมโครโฟนมีปัญหา (${errCode}) ลองกดใหม่อีกครั้ง`;
+        if (badgeEl) {
+          badgeEl.textContent = 'ยังรับเสียงไม่ได้';
+          badgeEl.className = 'font-kid text-xl font-bold text-rose-500 min-h-[2.25rem] flex items-center justify-center';
+        }
+        if (msgEl) {
+          msgEl.textContent = friendlyMsg;
+          msgEl.className = 'font-kid text-xs font-bold mt-1 text-rose-600';
+        }
+      };
+
       recognition.onend = () => stopListeningUI();
 
       appState.recognition = recognition;
@@ -1174,27 +1414,40 @@
       appState.isListening = false;
       const btn = document.getElementById('btnStartMic');
       if (!btn) return;
-      btn.classList.remove('pulse-mic', 'bg-rose-500', 'hover:bg-rose-600');
-      btn.classList.add('bg-sky-500', 'hover:bg-sky-600');
+      btn.classList.remove('pulse-mic', 'from-rose-500', 'to-red-600', 'hover:from-rose-600', 'hover:to-red-700', 'border-red-800');
+      btn.classList.add('from-sky-400', 'to-indigo-500', 'hover:from-sky-500', 'hover:to-indigo-600', 'border-indigo-700');
       document.getElementById('micBtnLabel').textContent = 'กดเพื่อฝึกอ่านออกเสียง';
     }
 
     function toggleSpeechRecognition() {
-      if (!appState.recognition) {
-        if (typeof Swal !== 'undefined') {
-          Swal.fire({
-            icon: 'info',
-            title: 'ไมโครโฟนไม่รองรับ',
-            text: 'แนะนำให้เปิดผ่าน Google Chrome นะครับ',
-            position: 'center'
-          });
-        }
+      if (window.location.protocol === 'file:') {
+        Swal.fire({
+          icon: 'warning',
+          title: 'เปิดจากไฟล์ในเครื่องใช้ไมค์ไม่ได้',
+          text: 'เบราว์เซอร์จะบล็อกไมโครโฟนเมื่อเปิดไฟล์จากเครื่องตรงๆ (file://) กรุณาอัปโหลดขึ้นเว็บที่เป็น https:// (เช่น GitHub Pages) แล้วเปิดผ่านลิงก์เว็บนะคะ',
+          position: 'center'
+        });
         return;
       }
-      if (appState.isListening) {
-        appState.recognition.stop();
-      } else {
-        appState.recognition.start();
+
+      if (!appState.recognition) {
+        Swal.fire({
+          icon: 'info',
+          title: 'เบราว์เซอร์นี้ไม่รองรับไมโครโฟน',
+          text: 'แนะนำให้เปิดใช้งานผ่าน Google Chrome หรือ Microsoft Edge นะคะ',
+          position: 'center'
+        });
+        return;
+      }
+
+      try {
+        if (appState.isListening) {
+          appState.recognition.stop();
+        } else {
+          appState.recognition.start();
+        }
+      } catch (err) {
+        stopListeningUI();
       }
     }
 
@@ -1668,7 +1921,7 @@
     <div class="bg-white/80 backdrop-blur-md rounded-3xl shadow-md border-2 border-sky-200 p-4 md:p-5 text-center space-y-2">
       <div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-sky-50 border border-sky-200 text-sky-800 text-xs md:text-sm font-bold">
         <i class="fa-solid fa-circle-info text-sky-500"></i>
-        <span>คำแนะนำ: ถ้าต้องการให้ได้ผลดี ควรเปิดใช้งานด้วย IE หรือ Microsoft Edge</span>
+        <span>คำแนะนำ: แนะนำให้เปิดใช้งานด้วย Google Chrome หรือ Microsoft Edge ผ่านลิงก์เว็บ (https://)</span>
       </div>
       <p class="font-kid text-sm font-bold text-slate-600">
         <i class="fa-solid fa-heart text-pink-400 mr-1"></i>
